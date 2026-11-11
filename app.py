@@ -117,7 +117,7 @@ def deploy_zip(name, data):
     """把 <name>.zip 覆盖式解压进暂存仓 STAGE_BASE/<name> → 提交推送 →
     真仓 ROOT/<name> ff-only 拉取；返回 (ok, 错误信息, log)。
     暂存仓不存在时从真仓拷 .git 建出来，之后一直复用。
-    顶层同名目录 X 取 X 的内容替换（不嵌套 X/X）；__MACOSX、.DS_Store 不进仓"""
+    顶层同名目录 X 取 X 的内容替换（不嵌套 X/X）；包内 .git、顶层 __MACOSX、.DS_Store 不进仓"""
     log = []
     stage, real = STAGE_BASE / name, ROOT / name
     try:
@@ -135,14 +135,20 @@ def deploy_zip(name, data):
             return False, out or "git pull 失败", log
         # 先整体校验再动工作区：坏包不能把暂存仓清空
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            for item in z.namelist():
-                segs = item.split("/")
-                if item.startswith("/") or ".." in segs or ".git" in segs:
-                    return False, f"压缩包内含非法路径: {item}", log
+            keep = []
+            for zi in z.infolist():
+                segs = zi.filename.split("/")
+                if zi.filename.startswith("/") or ".." in segs:
+                    return False, f"压缩包内含非法路径: {zi.filename}", log
+                if ".git" in segs:               # 包内 .git 整树剥掉，不再整包拒绝
+                    continue
+                keep.append(zi)
+            if not keep:
+                return False, "压缩包里没有可部署的文件", log
             tmp = Path(tempfile.mkdtemp(prefix=f".{name}.deploy-", dir=STAGE_BASE))
             try:
-                z.extractall(tmp)            # 解压进临时目录，全程不动仓
-                for zi in z.infolist():      # extractall 不还原权限位，执行位会丢
+                z.extractall(tmp, members=keep)  # 解压进临时目录，全程不动仓
+                for zi in keep:                  # extractall 不还原权限位，执行位会丢
                     mode = (zi.external_attr >> 16) & 0o777
                     if zi.create_system == 3 and mode:
                         os.chmod(tmp / zi.filename, mode)
