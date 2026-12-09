@@ -232,9 +232,10 @@ _RE_DEL = re.compile(r"~~(?!\s)([^~]+?)(?<!\s)~~")
 _RE_PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 
 _MD_CSS = """
-:root{--ink:#1d1d1f;--muted:#7a7a7a;--primary:#0066cc;--parchment:#f5f5f7;--hairline:#e0e0e0}
+:root{color-scheme:light dark;--ink:#1d1d1f;--muted:#7a7a7a;--primary:#0066cc;--canvas:#fff;--parchment:#f5f5f7;--hairline:#e0e0e0}
+@media (prefers-color-scheme:dark){:root{--ink:#f5f5f7;--muted:#98989d;--primary:#0a84ff;--canvas:#1c1c1e;--parchment:#000;--hairline:#38383a}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:#fff;color:var(--ink);font-family:system-ui,-apple-system,"SF Pro Text",sans-serif;font-size:16px;line-height:1.6;letter-spacing:-.2px}
+body{margin:0;background:var(--canvas);color:var(--ink);font-family:system-ui,-apple-system,"SF Pro Text",sans-serif;font-size:16px;line-height:1.6;letter-spacing:-.2px}
 main{max-width:760px;margin:0 auto;padding:20px 16px 64px}
 h1,h2,h3,h4,h5,h6{font-family:system-ui,-apple-system,"SF Pro Display",sans-serif;font-weight:600;line-height:1.3;margin:1.3em 0 .55em}
 h1{font-size:28px}h2{font-size:23px}h3{font-size:19px}h4,h5,h6{font-size:16px}
@@ -584,9 +585,11 @@ def login_page(err=""):
     return """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>fileweb</title><link rel=icon type=image/png sizes=32x32 href=/favicon-32.png>
 <link rel=manifest href=/manifest.json>
-<meta name=theme-color content=#f5f5f7>
+<meta name=theme-color content=#f5f5f7 media="(prefers-color-scheme: light)">
+<meta name=theme-color content=#000000 media="(prefers-color-scheme: dark)">
 <style>
-:root{--primary:#0066cc;--ink:#1d1d1f;--muted:#7a7a7a;--parchment:#f5f5f7}
+:root{color-scheme:light dark;--primary:#0066cc;--ink:#1d1d1f;--muted:#7a7a7a;--parchment:#f5f5f7;--canvas:#fff;--border:rgba(0,0,0,.08)}
+@media (prefers-color-scheme:dark){:root{--primary:#0a84ff;--ink:#f5f5f7;--muted:#98989d;--parchment:#000;--canvas:#1c1c1e;--border:rgba(255,255,255,.1)}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{font-family:system-ui,-apple-system,"SF Pro Text",sans-serif;font-size:17px;letter-spacing:-.374px;
 display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:var(--parchment);color:var(--ink)}
@@ -594,7 +597,7 @@ display:flex;align-items:center;justify-content:center;height:100vh;margin:0;bac
 h1{font-size:34px;font-weight:600;letter-spacing:-.374px;margin:0 0 6px}
 p{font-size:14px;letter-spacing:-.224px;color:var(--muted);margin:0 0 28px}
 input{width:100%;padding:12px 20px;height:48px;font-size:17px;margin:0 0 14px;border-radius:9999px;
-border:1px solid rgba(0,0,0,.08);background:#fff;color:var(--ink)}
+border:1px solid var(--border);background:var(--canvas);color:var(--ink)}
 button{width:100%;padding:11px 22px;font-size:17px;border:0;border-radius:9999px;background:var(--primary);color:#fff}
 button:active{transform:scale(.95)}
 .err{color:#ff3b30;font-size:14px;letter-spacing:-.224px;margin:0 0 14px}
