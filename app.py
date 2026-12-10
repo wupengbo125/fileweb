@@ -232,29 +232,29 @@ _RE_DEL = re.compile(r"~~(?!\s)([^~]+?)(?<!\s)~~")
 _RE_PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 
 _MD_CSS = """
-:root{color-scheme:light dark;--ink:#1d1d1f;--muted:#7a7a7a;--primary:#0066cc;--canvas:#fff;--parchment:#f5f5f7;--hairline:#e0e0e0}
-@media (prefers-color-scheme:dark){:root{--ink:#f5f5f7;--muted:#98989d;--primary:#0a84ff;--canvas:#1c1c1e;--parchment:#000;--hairline:#38383a}}
+:root{color-scheme:light dark;--ink:#1F1D1A;--text-2:#5C584F;--tint:#B45309;--surface:#fff;--surface-2:#F1EFEA;--hairline:#E4E1D9}
+@media (prefers-color-scheme:dark){:root{--ink:#DEDCD6;--text-2:#A09D95;--tint:#C08A3E;--surface:#1C1C1A;--surface-2:#262624;--hairline:#33322F}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:var(--canvas);color:var(--ink);font-family:system-ui,-apple-system,"SF Pro Text",sans-serif;font-size:16px;line-height:1.6;letter-spacing:-.2px}
+body{margin:0;background:var(--surface);color:var(--ink);font-family:system-ui,-apple-system,"SF Pro Text",sans-serif;font-size:16px;line-height:1.6;letter-spacing:-.2px}
 main{max-width:760px;margin:0 auto;padding:20px 16px 64px}
 h1,h2,h3,h4,h5,h6{font-family:system-ui,-apple-system,"SF Pro Display",sans-serif;font-weight:600;line-height:1.3;margin:1.3em 0 .55em}
 h1{font-size:28px}h2{font-size:23px}h3{font-size:19px}h4,h5,h6{font-size:16px}
 main>:first-child{margin-top:0}
 p{margin:.65em 0}
-a{color:var(--primary);text-decoration:none}
-code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:.92em;background:var(--parchment);border-radius:5px;padding:.1em .36em}
-pre{background:var(--parchment);border-radius:10px;padding:12px 14px;overflow:auto;margin:.8em 0}
+a{color:var(--tint);text-decoration:none}
+code{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:.92em;background:var(--surface-2);border-radius:5px;padding:.1em .36em}
+pre{background:var(--surface-2);border-radius:10px;padding:12px 14px;overflow:auto;margin:.8em 0}
 pre code{background:none;padding:0;font-size:14px;line-height:1.5}
-blockquote{margin:.8em 0;padding:.15em 0 .15em 14px;border-left:3px solid var(--hairline);color:var(--muted)}
+blockquote{margin:.8em 0;padding:.15em 0 .15em 14px;border-left:3px solid var(--hairline);color:var(--text-2)}
 blockquote p{margin:.3em 0}
 hr{border:0;border-top:1px solid var(--hairline);margin:1.6em 0}
 ul,ol{margin:.65em 0;padding-left:1.5em}
 li{margin:.22em 0}
 table{border-collapse:collapse;width:100%;margin:.9em 0;font-size:15px}
 th,td{border:1px solid var(--hairline);padding:7px 10px;text-align:left}
-th{background:var(--parchment);font-weight:600}
+th{background:var(--surface-2);font-weight:600}
 img{max-width:100%;height:auto}
-del{color:var(--muted)}
+del{color:var(--text-2)}
 """
 
 
@@ -487,6 +487,7 @@ def md_page(name, body):
     """把渲染好的 HTML 片段包成完整页面（内联样式，色板跟主 UI 一致）"""
     head = ('<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+            '<meta name="color-scheme" content="light dark">'
             f"<title>{esc(name)}</title><style>{_MD_CSS}</style></head>\n<body><main>\n")
     return head + body + "\n</main></body></html>"
 
@@ -570,7 +571,7 @@ def _md_selftest():
 
     pg = md_page("<hi>.md", md_render("# 页"))
     ck("整页包装", "<!doctype html>" in pg and "<title>&lt;hi&gt;.md</title>" in pg
-       and "<style>" in pg and "--ink:#1d1d1f" in pg and "<h1>页</h1>" in pg, pg)
+       and "<style>" in pg and "--ink:" in pg and "<h1>页</h1>" in pg, pg)
 
     for name, got in fails:
         print(f"FAIL {name} → {got[:200]}")
@@ -585,22 +586,23 @@ def login_page(err=""):
     return """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>fileweb</title><link rel=icon type=image/png sizes=32x32 href=/favicon-32.png>
 <link rel=manifest href=/manifest.json>
-<meta name=theme-color content=#f5f5f7 media="(prefers-color-scheme: light)">
-<meta name=theme-color content=#000000 media="(prefers-color-scheme: dark)">
+<meta name=theme-color content=#FAF9F6 media="(prefers-color-scheme: light)">
+<meta name=theme-color content=#141413 media="(prefers-color-scheme: dark)">
+<meta name=color-scheme content="light dark">
 <style>
-:root{color-scheme:light dark;--primary:#0066cc;--ink:#1d1d1f;--muted:#7a7a7a;--parchment:#f5f5f7;--canvas:#fff;--border:rgba(0,0,0,.08)}
-@media (prefers-color-scheme:dark){:root{--primary:#0a84ff;--ink:#f5f5f7;--muted:#98989d;--parchment:#000;--canvas:#1c1c1e;--border:rgba(255,255,255,.1)}}
+:root{color-scheme:light dark;--tint:#B45309;--tint-fg:#fff;--danger:#DC2626;--ink:#1F1D1A;--text-2:#5C584F;--bg:#FAF9F6;--surface:#fff;--line:#E4E1D9}
+@media (prefers-color-scheme:dark){:root{--tint:#A8752F;--tint-fg:#1A1610;--danger:#C0392B;--ink:#DEDCD6;--text-2:#A09D95;--bg:#141413;--surface:#1C1C1A;--line:#33322F}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{font-family:system-ui,-apple-system,"SF Pro Text",sans-serif;font-size:17px;letter-spacing:-.374px;
-display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:var(--parchment);color:var(--ink)}
+display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:var(--bg);color:var(--ink)}
 .card{width:82%;max-width:340px;text-align:center}
 h1{font-size:34px;font-weight:600;letter-spacing:-.374px;margin:0 0 6px}
-p{font-size:14px;letter-spacing:-.224px;color:var(--muted);margin:0 0 28px}
-input{width:100%;padding:12px 20px;height:48px;font-size:17px;margin:0 0 14px;border-radius:9999px;
-border:1px solid var(--border);background:var(--canvas);color:var(--ink)}
-button{width:100%;padding:11px 22px;font-size:17px;border:0;border-radius:9999px;background:var(--primary);color:#fff}
+p{font-size:14px;letter-spacing:-.224px;color:var(--text-2);margin:0 0 28px}
+input{width:100%;padding:12px 20px;height:48px;font-size:17px;margin:0 0 14px;border-radius:12px;
+border:1px solid var(--line);background:var(--surface);color:var(--ink)}
+button{width:100%;padding:11px 22px;font-size:17px;border:0;border-radius:12px;background:var(--tint);color:var(--tint-fg)}
 button:active{transform:scale(.95)}
-.err{color:#ff3b30;font-size:14px;letter-spacing:-.224px;margin:0 0 14px}
+.err{color:var(--danger);font-size:14px;letter-spacing:-.224px;margin:0 0 14px}
 </style><div class=card><h1>fileweb</h1><p>在手机上查看并修改这台机器的文件</p>""" + \
         (f'<p class=err>{err}</p>' if err else "") + \
         '<form method=post><input type=password name=password placeholder=密码 autofocus><button>进入</button></form></div>' \

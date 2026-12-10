@@ -1,5 +1,5 @@
 /* fileweb service worker —— 满足 PWA 安装要求 + 基础离线缓存 */
-const CACHE = "fileweb-v1";
+const CACHE = "fileweb-v2";
 const CORE = ["/", "/manifest.json", "/icon-192.png", "/icon-512.png",
               "/apple-touch-icon.png", "/favicon-32.png"];
 
