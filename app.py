@@ -726,7 +726,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(n) if n else b""
+        if not n:
+            return b""
+        raw = self.rfile.read(n)
+        if len(raw) < n:
+            raise EOFError(f"上传中断：仅收到 {len(raw)}/{n} 字节（{len(raw) * 100 // n}%）")
+        return raw
 
     def _multipart(self):
         """解析 multipart 上传，返回 (普通字段 dict, file part)；非 multipart 抛 ValueError"""
