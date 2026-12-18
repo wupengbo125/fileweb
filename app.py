@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from email import policy
 from email.parser import BytesParser
@@ -82,38 +82,48 @@ def git_repo_root(p):
 
 
 def git(root, *args):
-    """在 root 里跑 git 子命令，返回 (returncode, stdout+stderr)；禁交互提示且慢速断流快速失败"""
+    """在 root 里跑 git 子命令，返回 (returncode, stdout+stderr)；HTTPS/SSH 均禁交互提示并快速断流"""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
     env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "30")
+    env.setdefault("GIT_SSH_COMMAND",
+                   "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=2")
     r = subprocess.run(("git",) + args, cwd=str(root), stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, timeout=90, env=env)
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
-def sync_repo(root):
+def sync_repo(root, emit=None):
     """pull → add -A → commit（信息 debug，无改动则跳过）→ push；返回 (ok, 错误信息, log)"""
     log = []
+    step = emit or (lambda _msg: None)
+    name = root.name
     try:
-        for args in (("pull",), ("add", "-A")):
-            code, out = git(root, *args)
-            log.append(f"git {' '.join(args)} → {out.splitlines()[0] if out else 'ok'}")
-            if code:
-                return False, out or f"git {args[0]} 失败", log
+        step(f"{name}：git pull 中…")
+        code, out = git(root, "pull")
+        log.append(f"git pull → {out.splitlines()[0] if out else 'ok'}")
+        if code:
+            return False, out or "git pull 失败", log
+        code, out = git(root, "add", "-A")
+        log.append(f"git add -A → {out.splitlines()[0] if out else 'ok'}")
+        if code:
+            return False, out or "git add 失败", log
         if git(root, "diff", "--cached", "--quiet")[0]:   # 有暂存改动才提交
+            step(f"{name}：git commit 中…")
             code, out = git(root, "commit", "--no-verify", "-m", "debug")
             log.append(f"git commit --no-verify → {out.splitlines()[0] if out else 'ok'}")
             if code:
                 return False, out or "git commit 失败", log
         else:
             log.append("git commit → 无改动，跳过")
+        step(f"{name}：git push 中…")
         code, out = git(root, "push")
-        log.append(f"git push → {out.splitlines()[0] if out else 'ok'}")
+        log.append(f"git push → {out or 'ok'}")
         if code:
             return False, out or "git push 失败", log
-    except subprocess.TimeoutExpired:
-        return False, "同步超时", log
+    except subprocess.TimeoutExpired as e:
+        return False, f"同步超时（{' '.join(e.cmd)}）", log
     return True, "", log
 
 
@@ -659,6 +669,24 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
 
+    def _start_stream(self):
+        """开启 NDJSON 分阶段实时响应流，返回线程安全的 emit(obj) 函数"""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        wlock = threading.Lock()
+        def emit(obj):
+            line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+            with wlock:
+                try:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+        return emit
+
     def _authed(self):
         c = self.headers.get("Cookie", "")
         return any(part.strip() == f"{COOKIE}={TOKEN}" for part in c.split(";"))
@@ -837,34 +865,63 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_sync(self):
         """同步当前所在仓库：先 pull，再 commit（信息 debug），最后 push；
-        在 GitHub 根目录时并发同步其下所有仓库"""
+        在 GitHub 根目录时并发同步其下所有仓库（支持 ?stream=1 实时回报进度）"""
+        stream = parse_qs(urlparse(self.path).query).get("stream") == ["1"]
         try:
             p = safe_path(json.loads(self._body().decode()).get("path", ""))
         except (PermissionError, ValueError) as e:
             return self._json({"error": f"请求无效: {e}"}, 400)
         base = p if p.is_dir() else p.parent
 
-        with _LOCK:
-            if base == ROOT:
-                repos = sorted(d for d in ROOT.iterdir() if d.is_dir() and (d / ".git").exists())
-                if not repos:
-                    return self._json({"error": "根目录下没有 Git 仓库"}, 400)
-                with ThreadPoolExecutor(max_workers=min(8, len(repos))) as ex:
-                    rs = list(ex.map(sync_repo, repos))
-                log = [f"{r.name} → {lg[-1] if lg else 'ok'}" for r, (_, _, lg) in zip(repos, rs)]
-                failed = [r.name for r, (ok, _, _) in zip(repos, rs) if not ok]
-                if failed:
-                    names = "、".join(failed[:3]) + ("…" if len(failed) > 3 else "")
-                    return self._json({"error": f"{len(failed)} 个仓库失败：{names}", "log": log}, 400)
-                return self._json({"ok": True, "repo": f"{len(repos)} 个仓库", "log": log})
+        def run_sync(emit=None):
+            step = emit or (lambda _msg: None)
+            with _LOCK:
+                if base == ROOT:
+                    repos = sorted(d for d in ROOT.iterdir() if d.is_dir() and (d / ".git").exists())
+                    if not repos:
+                        return False, "根目录下没有 Git 仓库", None, []
+                    total = len(repos)
+                    step(f"同步仓库 0/{total}…")
+                    results = {}
+                    done_cnt = 0
+                    with ThreadPoolExecutor(max_workers=min(8, total)) as ex:
+                        fmap = {ex.submit(sync_repo, r): r for r in repos}
+                        for fut in as_completed(fmap):
+                            r = fmap[fut]
+                            ok_r, err_r, lg_r = fut.result()
+                            results[r] = (ok_r, err_r, lg_r)
+                            done_cnt += 1
+                            tag = "✓" if ok_r else "✗"
+                            step(f"同步仓库 {done_cnt}/{total}（{r.name} {tag}）…")
+                    log = [f"{r.name} → {results[r][2][-1] if results[r][2] else 'ok'}" for r in repos]
+                    failed = [r.name for r in repos if not results[r][0]]
+                    if failed:
+                        names = "、".join(failed[:3]) + ("…" if len(failed) > 3 else "")
+                        return False, f"{len(failed)} 个仓库失败：{names}", None, log
+                    return True, "", f"{total} 个仓库", log
 
-            root = git_repo_root(base)
-            if not root:
-                return self._json({"error": "当前目录不在 Git 仓库中"}, 400)
-            ok, err, log = sync_repo(root)
+                root = git_repo_root(base)
+                if not root:
+                    return False, "当前目录不在 Git 仓库中", None, []
+                ok, err, log = sync_repo(root, emit=step)
+                return ok, err, root.name, log
+
+        if not stream:
+            ok, err, repo, log = run_sync()
             if not ok:
                 return self._json({"error": err, "log": log}, 400)
-            return self._json({"ok": True, "repo": root.name, "log": log})
+            return self._json({"ok": True, "repo": repo, "log": log})
+
+        emit = self._start_stream()
+        try:
+            emit({"stage": "等待锁释放…"})
+            ok, err, repo, log = run_sync(emit=lambda st: emit({"stage": st}))
+            if not ok:
+                emit({"done": True, "ok": False, "error": err, "log": log})
+            else:
+                emit({"done": True, "ok": True, "repo": repo, "log": log})
+        except Exception as e:
+            emit({"done": True, "ok": False, "error": f"同步失败: {e}"})
 
     def api_delete(self):
         """删除文件或文件夹（目录连内容一起删），不可撤销"""
@@ -967,6 +1024,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_deploy(self):
         """上传 <项目名>.zip → 覆盖式解压进暂存仓 → 提交推送 → 真仓 ff-only 拉取（支持 ?stream=1 分阶段实时回报）"""
         stream = parse_qs(urlparse(self.path).query).get("stream") == ["1"]
+        emit = None
         try:
             _, fp = self._multipart()      # 表单只需要文件 part，普通字段用不上
             if fp is None or not fp.get_filename():
@@ -986,33 +1044,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"error": err, "log": log}, 400)
                 return self._json({"ok": True, "log": log})
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            self.end_headers()
-
-            def emit_obj(obj):
-                try:
-                    self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-                    self.wfile.flush()
-                except OSError:
-                    pass
-
-            emit_obj({"stage": "等待锁释放…"})
+            emit = self._start_stream()
+            emit({"stage": "等待锁释放…"})
             with _LOCK:
-                ok, err, log = deploy_zip(name, data, emit=lambda st: emit_obj({"stage": st}))
+                ok, err, log = deploy_zip(name, data, emit=lambda st: emit({"stage": st}))
             if not ok:
-                emit_obj({"done": True, "ok": False, "error": err, "log": log})
+                emit({"done": True, "ok": False, "error": err, "log": log})
             else:
-                emit_obj({"done": True, "ok": True, "log": log})
+                emit({"done": True, "ok": True, "log": log})
         except Exception as e:
-            if stream:
-                try:
-                    self.wfile.write((json.dumps({"done": True, "ok": False, "error": f"上传失败: {e}"}, ensure_ascii=False) + "\n").encode("utf-8"))
-                    self.wfile.flush()
-                except OSError:
-                    pass
+            if emit is not None:
+                emit({"done": True, "ok": False, "error": f"上传失败: {e}"})
             else:
                 return self._json({"error": f"上传失败: {e}"}, 400)
 

@@ -1875,21 +1875,92 @@ async function create(kind) {
   if (!isDir) open(d.path, nm);
 }
 
-async function sync() {
+// 统一 NDJSON 分阶段流式请求（兼容旧后端纯 JSON；带上传进度、超时与异常兜底）
+function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
   fab.disabled = true;
-  toast("Git 同步中…", true);
-  try {
-    const d = await api("/api/sync", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: cur })
-    });
-    hideToast();
-    if (d && d.ok) { okFlash(); render(cur); }
-    else if (d) fail("同步失败", d.error, d.log);
-  } finally {
-    fab.disabled = false;
+  toast(initialToast, true);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", url, true);
+  xhr.timeout = 180000;
+  if (headers) {
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
   }
+
+  let processed = 0;
+  let serverStarted = false;
+  let finalResult = null;
+
+  const parseLines = (flushAll) => {
+    const text = xhr.responseText || "";
+    const chunk = text.slice(processed);
+    if (!chunk) return;
+    const lines = chunk.split("\n");
+    const limit = flushAll ? lines.length : lines.length - 1;
+    let consumed = 0;
+    for (let i = 0; i < limit; i++) {
+      consumed += lines[i].length + (i < lines.length - 1 ? 1 : 0);
+      const ln = lines[i].trim();
+      if (!ln) continue;
+      try {
+        const ev = JSON.parse(ln);
+        if (ev.stage) { serverStarted = true; toast(ev.stage, true); }
+        if (ev.done || ev.ok !== undefined || ev.error !== undefined) finalResult = ev;
+      } catch (_) {}
+    }
+    processed += consumed;
+  };
+
+  if (trackUpload) {
+    xhr.upload.onprogress = (e) => {
+      if (!serverStarted && e.lengthComputable && e.total > 0) {
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        toast(pct >= 100 ? "上传完成，准备解压…" : `上传中 ${pct}%…`, true);
+      }
+    };
+    xhr.upload.onload = () => {
+      if (!serverStarted && !finalResult) toast("上传完成，准备解压…", true);
+    };
+  }
+  xhr.onprogress = () => parseLines(false);
+
+  const finish = (errMsg) => {
+    fab.disabled = false;
+    hideToast();
+    if (onDone) onDone();
+    if (errMsg) { fail("同步失败", errMsg); return; }
+    if (xhr.status === 401 || (xhr.responseURL && xhr.responseURL.includes("/login"))) {
+      location = "/login";
+      return;
+    }
+    parseLines(true);
+    if (!finalResult && xhr.responseText) {
+      try { finalResult = JSON.parse(xhr.responseText); } catch (_) {}
+    }
+    if (finalResult && finalResult.ok) {
+      okFlash();
+      render(cur);
+    } else if (finalResult) {
+      fail("同步失败", finalResult.error || `同步失败 (${xhr.status})`, finalResult.log);
+    } else {
+      fail("同步失败", `服务器返回异常 (${xhr.status || '连接中断'})`);
+    }
+  };
+
+  xhr.onload = () => finish(null);
+  xhr.onerror = () => finish("网络连接中断，请检查服务器或网络状态");
+  xhr.ontimeout = () => finish("同步超时（超过 3 分钟未响应），请检查服务器 git 状态");
+  xhr.send(body);
+}
+
+function sync() {
+  postStream({
+    url: "/api/sync?stream=1",
+    body: JSON.stringify({ path: cur }),
+    headers: { "Content-Type": "application/json" },
+    initialToast: "准备同步 GitHub 仓库…",
+    trackUpload: false,
+  });
 }
 
 fileinp.onchange = async () => {
@@ -1914,79 +1985,15 @@ fileinp.onchange = async () => {
 zipinp.onchange = () => {
   const f = zipinp.files[0];
   if (!f) return;
-  fab.disabled = true;
-  toast("上传中 0%…", true);
   const fd = new FormData();
   fd.append("file", f);
-
-  const xhr = new XMLHttpRequest();
-  xhr.open("POST", "/api/deploy?stream=1", true);
-  xhr.timeout = 180000;
-
-  let processed = 0;
-  let finalResult = null;
-
-  const parseLines = (flushAll) => {
-    const text = xhr.responseText || "";
-    const chunk = text.slice(processed);
-    if (!chunk) return;
-    const lines = chunk.split("\n");
-    const limit = flushAll ? lines.length : lines.length - 1;
-    let consumed = 0;
-    for (let i = 0; i < limit; i++) {
-      consumed += lines[i].length + (i < lines.length - 1 ? 1 : 0);
-      const ln = lines[i].trim();
-      if (!ln) continue;
-      try {
-        const ev = JSON.parse(ln);
-        if (ev.stage) toast(ev.stage, true);
-        if (ev.done || ev.ok !== undefined || ev.error !== undefined) finalResult = ev;
-      } catch (_) {}
-    }
-    processed += consumed;
-  };
-
-  xhr.upload.onprogress = (e) => {
-    if (e.lengthComputable && e.total > 0) {
-      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
-      toast(pct >= 100 ? "上传完成，准备解压…" : `上传中 ${pct}%…`, true);
-    }
-  };
-  xhr.upload.onload = () => {
-    if (!finalResult) toast("上传完成，准备解压…", true);
-  };
-  xhr.onprogress = () => parseLines(false);
-
-  const finish = (errMsg) => {
-    fab.disabled = false;
-    hideToast();
-    zipinp.value = "";
-    if (errMsg) {
-      fail("同步失败", errMsg);
-      return;
-    }
-    if (xhr.status === 401 || (xhr.responseURL && xhr.responseURL.includes("/login"))) {
-      location = "/login";
-      return;
-    }
-    parseLines(true);
-    if (!finalResult && xhr.responseText) {
-      try { finalResult = JSON.parse(xhr.responseText); } catch (_) {}
-    }
-    if (finalResult && finalResult.ok) {
-      okFlash();
-      render(cur);
-    } else if (finalResult) {
-      fail("同步失败", finalResult.error || `同步失败 (${xhr.status})`, finalResult.log);
-    } else {
-      fail("同步失败", `服务器返回异常 (${xhr.status || '连接中断'})`);
-    }
-  };
-
-  xhr.onload = () => finish(null);
-  xhr.onerror = () => finish("网络连接中断，请检查服务器或网络状态");
-  xhr.ontimeout = () => finish("同步超时（超过 3 分钟未响应），请检查服务器 git 状态");
-  xhr.send(fd);
+  postStream({
+    url: "/api/deploy?stream=1",
+    body: fd,
+    initialToast: "上传中 0%…",
+    trackUpload: true,
+    onDone: () => { zipinp.value = ""; },
+  });
 };
 
 // ==========================================================================
