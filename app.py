@@ -82,9 +82,13 @@ def git_repo_root(p):
 
 
 def git(root, *args):
-    """在 root 里跑 git 子命令，返回 (returncode, stdout+stderr)"""
-    r = subprocess.run(("git",) + args, cwd=str(root), capture_output=True,
-                       text=True, timeout=300)
+    """在 root 里跑 git 子命令，返回 (returncode, stdout+stderr)；禁交互提示且慢速断流快速失败"""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+    env.setdefault("GIT_HTTP_LOW_SPEED_TIME", "30")
+    r = subprocess.run(("git",) + args, cwd=str(root), stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=90, env=env)
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
@@ -113,26 +117,30 @@ def sync_repo(root):
     return True, "", log
 
 
-def deploy_zip(name, data):
+def deploy_zip(name, data, emit=None):
     """把 <name>.zip 覆盖式解压进暂存仓 STAGE_BASE/<name> → 提交推送 →
     真仓 ROOT/<name> ff-only 拉取；返回 (ok, 错误信息, log)。
     暂存仓不存在时从真仓拷 .git 建出来，之后一直复用。
     顶层同名目录 X 取 X 的内容替换（不嵌套 X/X）；包内 .git、顶层 __MACOSX、.DS_Store 不进仓"""
     log = []
+    step = emit or (lambda _msg: None)
     stage, real = STAGE_BASE / name, ROOT / name
     try:
         if not (stage / ".git").is_dir():        # 首次：拷真仓的 .git（不拷 1.3G 工作区）
             if not (real / ".git").is_dir():
                 return False, f"真仓 {real} 不存在或不是 Git 仓库", log
+            step("初始化暂存仓…")
             shutil.copytree(real / ".git", stage / ".git")
             code, out = git(stage, "reset", "--hard")   # 拷来的仓工作区是空的，按 HEAD 铺出来
             log.append(f"git reset --hard → {out.splitlines()[0] if out else 'ok'}")
             if code:
                 return False, out or "git reset 失败", log
+        step("拉取远端最新代码…")
         code, out = git(stage, "pull")
         log.append(f"git pull → {out.splitlines()[0] if out else 'ok'}")
         if code:
             return False, out or "git pull 失败", log
+        step("解压中…")
         # 先整体校验再动工作区：坏包不能把暂存仓清空
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             keep = []
@@ -178,11 +186,12 @@ def deploy_zip(name, data):
                 os.rename(src, stage)       # 整目录换根，无逐条搬动
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+        step("解压完成，正在 Git 提交…")
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
         # RuntimeError：加密包；NotImplementedError：未知压缩法
         return False, f"不是有效的 zip: {e}", log
-    except subprocess.TimeoutExpired:
-        return False, "同步超时", log
+    except subprocess.TimeoutExpired as e:
+        return False, f"同步超时（{' '.join(e.cmd)}）", log
 
     try:
         code, out = git(stage, "add", "-A")
@@ -197,16 +206,18 @@ def deploy_zip(name, data):
                 return False, out or "git commit 失败", log
         else:
             log.append("无改动，跳过")
+        step("Git push 中…")
         code, out = git(stage, "push")
-        log.append(f"git push → {out.splitlines()[0] if out else 'ok'}")
+        log.append(f"git push → {out or 'ok'}")
         if code:
             return False, out or "git push 失败", log
+        step("推送完成，同步本地目录中…")
         code, out = git(real, "pull", "--ff-only")
-        log.append(f"git pull --ff-only → {out.splitlines()[0] if out else 'ok'}")
+        log.append(f"git pull --ff-only → {out or 'ok'}")
         if code:                                 # push 已成功，真仓拉取失败不回滚
-            return False, f"已推送，但 {name} 拉取失败", log
-    except subprocess.TimeoutExpired:
-        return False, "同步超时", log
+            return False, f"已推送，但 {name} 拉取失败：{out}" if out else f"已推送，但 {name} 拉取失败", log
+    except subprocess.TimeoutExpired as e:
+        return False, f"同步超时（{' '.join(e.cmd)}）", log
     return True, "", log
 
 
@@ -954,7 +965,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": f"上传失败: {e}"}, 400)
 
     def api_deploy(self):
-        """上传 <项目名>.zip → 覆盖式解压进暂存仓 → 提交推送 → 真仓 ff-only 拉取"""
+        """上传 <项目名>.zip → 覆盖式解压进暂存仓 → 提交推送 → 真仓 ff-only 拉取（支持 ?stream=1 分阶段实时回报）"""
+        stream = parse_qs(urlparse(self.path).query).get("stream") == ["1"]
         try:
             _, fp = self._multipart()      # 表单只需要文件 part，普通字段用不上
             if fp is None or not fp.get_filename():
@@ -967,13 +979,42 @@ class Handler(BaseHTTPRequestHandler):
             data = fp.get_payload(decode=True)
             if len(data) > MAX_UPLOAD_SIZE:
                 return self._json({"error": f"超过 {human(MAX_UPLOAD_SIZE)} 上限"}, 400)
+            if not stream:
+                with _LOCK:
+                    ok, err, log = deploy_zip(name, data)
+                if not ok:
+                    return self._json({"error": err, "log": log}, 400)
+                return self._json({"ok": True, "log": log})
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def emit_obj(obj):
+                try:
+                    self.wfile.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+            emit_obj({"stage": "等待锁释放…"})
             with _LOCK:
-                ok, err, log = deploy_zip(name, data)
+                ok, err, log = deploy_zip(name, data, emit=lambda st: emit_obj({"stage": st}))
             if not ok:
-                return self._json({"error": err, "log": log}, 400)
-            return self._json({"ok": True, "log": log})
+                emit_obj({"done": True, "ok": False, "error": err, "log": log})
+            else:
+                emit_obj({"done": True, "ok": True, "log": log})
         except Exception as e:
-            return self._json({"error": f"上传失败: {e}"}, 400)
+            if stream:
+                try:
+                    self.wfile.write((json.dumps({"done": True, "ok": False, "error": f"上传失败: {e}"}, ensure_ascii=False) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            else:
+                return self._json({"error": f"上传失败: {e}"}, 400)
 
 
 def main():
