@@ -291,9 +291,10 @@
     color: var(--ink);
     transition: background-color .15s ease, transform .12s ease, opacity .15s ease;
   }
-  .ibtn:hover:not(:disabled) { background: var(--sub); }
-  .ibtn:active:not(:disabled) { background: var(--accent-soft); transform: scale(0.92); }
+  .ibtn:active:not(:disabled) { background: var(--accent-soft); transform: scale(0.90); }
   .ibtn:disabled { color: var(--faint); opacity: .45; cursor: default; }
+  @keyframes fwSpin { to { transform: rotate(360deg); } }
+  .ibtn.spinning svg { animation: fwSpin .55s cubic-bezier(0.32, 0.72, 0, 1) infinite; }
 
   .tbtn {
     flex: none; height: 36px; padding: 0 12px;
@@ -302,7 +303,6 @@
     color: var(--ink); font-size: 14.5px; font-weight: 500; white-space: nowrap;
     transition: background-color .15s ease, transform .12s ease;
   }
-  .tbtn:hover { background: var(--sub); }
   .tbtn:active { background: var(--accent-soft); transform: scale(0.95); }
 
   .btn-primary {
@@ -312,9 +312,14 @@
     font-size: 14px; font-weight: 600;
     transition: opacity .15s ease, transform .12s ease, background-color .15s ease;
   }
-  .btn-primary:hover:not(:disabled) { background: var(--accent-bright); }
   .btn-primary:active:not(:disabled) { transform: scale(0.96); }
   .btn-primary:disabled { opacity: .4; cursor: default; }
+
+  @media (hover: hover) and (pointer: fine) {
+    .ibtn:hover:not(:disabled) { background: var(--sub); }
+    .tbtn:hover { background: var(--sub); }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-bright); }
+        }
 
   /* ---- 面包屑路径 ---- */
   #crumbs {
@@ -1741,10 +1746,24 @@ async function save(force) {
 }
 
 async function refresh() {
-  if (!curFile) return render(cur);
-  if (isPreview) { showPreview(); return; }
-  if (ta.value !== savedVal && !(await confirmDiscard())) return;
-  open(curFile, curFile.split("/").pop());
+  const btn = document.getElementById("refresh");
+  if (btn.classList.contains("spinning")) return;
+  if (curFile && !isPreview && ta.value !== savedVal && !(await confirmDiscard())) return;
+  btn.classList.add("spinning");
+  const t0 = Date.now();
+  let ok = false;
+  try {
+    if (!curFile) ok = !!(await render(cur));
+    else if (isPreview) { await showPreview(); ok = true; }
+    else { await open(curFile, curFile.split("/").pop()); ok = true; }
+  } finally {
+    const wait = Math.max(0, 520 - (Date.now() - t0));
+    setTimeout(() => {
+      btn.classList.remove("spinning");
+      btn.blur();
+      if (ok) toast("已刷新");
+    }, wait);
+  }
 }
 document.getElementById("refresh").onclick = refresh;
 
@@ -1913,11 +1932,15 @@ function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
   };
 
   if (trackUpload) {
-    let upLoaded = 0, upTotal = 0, lastProg = Date.now();
+    let upLoaded = 0, upTotal = 0, uploadDone = false, lastProg = Date.now();
     const mb = (b) => (b / 1048576).toFixed(1);
     const upToast = () => {
       if (serverStarted || finalResult || !upTotal) return;
       const idle = Math.round((Date.now() - lastProg) / 1000);
+      if (uploadDone) {
+        toast(idle >= 5 ? `上传完成，服务器解析中（${idle}s）…` : "上传完成，服务器处理中…", true);
+        return;
+      }
       const base = `上传中 ${Math.min(100, Math.round((upLoaded / upTotal) * 100))}%（${mb(upLoaded)}/${mb(upTotal)} MB）`;
       toast(idle >= 15 ? `⚠️ ${idle} 秒无进展，链路可能中断 · ${base}` : base, true);
     };
@@ -1927,6 +1950,7 @@ function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
       upToast();
     };
     xhr.upload.onload = () => {
+      uploadDone = true;
       lastProg = Date.now();
       if (!serverStarted && !finalResult) toast("上传完成，服务器处理中…", true);
     };
@@ -1934,10 +1958,12 @@ function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
   }
   xhr.onprogress = () => parseLines(false);
 
-  // 网络断了/超时：服务器可能已经收到包并做到一半，拉它的部署日志来看真实进度
+  // 网络断了/超时：部署场景下拉服务器部署日志，普通 Git 同步直接报错不混入旧部署日志
   const failWithLog = async (title, msg) => {
     let log = [];
-    try { const d = await api("/api/deploy/log"); if (d && d.log) log = d.log; } catch (_) {}
+    if (trackUpload) {
+      try { const d = await api("/api/deploy/log"); if (d && d.log) log = d.log; } catch (_) {}
+    }
     fail(title, msg, log);
   };
 
