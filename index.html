@@ -1890,6 +1890,7 @@ function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
   let processed = 0;
   let serverStarted = false;
   let finalResult = null;
+  let stallTimer = null;
 
   const parseLines = (flushAll) => {
     const text = xhr.responseText || "";
@@ -1912,23 +1913,40 @@ function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
   };
 
   if (trackUpload) {
+    let upLoaded = 0, upTotal = 0, lastProg = Date.now();
+    const mb = (b) => (b / 1048576).toFixed(1);
+    const upToast = () => {
+      if (serverStarted || finalResult || !upTotal) return;
+      const idle = Math.round((Date.now() - lastProg) / 1000);
+      const base = `上传中 ${Math.min(100, Math.round((upLoaded / upTotal) * 100))}%（${mb(upLoaded)}/${mb(upTotal)} MB）`;
+      toast(idle >= 15 ? `⚠️ ${idle} 秒无进展，链路可能中断 · ${base}` : base, true);
+    };
     xhr.upload.onprogress = (e) => {
-      if (!serverStarted && e.lengthComputable && e.total > 0) {
-        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
-        toast(pct >= 100 ? "上传完成，准备解压…" : `上传中 ${pct}%…`, true);
-      }
+      if (e.lengthComputable && e.total > 0) { upLoaded = e.loaded; upTotal = e.total; }
+      lastProg = Date.now();
+      upToast();
     };
     xhr.upload.onload = () => {
-      if (!serverStarted && !finalResult) toast("上传完成，准备解压…", true);
+      lastProg = Date.now();
+      if (!serverStarted && !finalResult) toast("上传完成，服务器处理中…", true);
     };
+    stallTimer = setInterval(upToast, 1000);
   }
   xhr.onprogress = () => parseLines(false);
 
-  const finish = (errMsg) => {
+  // 网络断了/超时：服务器可能已经收到包并做到一半，拉它的部署日志来看真实进度
+  const failWithLog = async (title, msg) => {
+    let log = [];
+    try { const d = await api("/api/deploy/log"); if (d && d.log) log = d.log; } catch (_) {}
+    fail(title, msg, log);
+  };
+
+  const finish = async (errMsg) => {
+    clearInterval(stallTimer);
     fab.disabled = false;
     hideToast();
     if (onDone) onDone();
-    if (errMsg) { fail("同步失败", errMsg); return; }
+    if (errMsg) { await failWithLog("同步失败", errMsg); return; }
     if (xhr.status === 401 || (xhr.responseURL && xhr.responseURL.includes("/login"))) {
       location = "/login";
       return;
@@ -1943,7 +1961,7 @@ function postStream({ url, body, headers, initialToast, trackUpload, onDone }) {
     } else if (finalResult) {
       fail("同步失败", finalResult.error || `同步失败 (${xhr.status})`, finalResult.log);
     } else {
-      fail("同步失败", `服务器返回异常 (${xhr.status || '连接中断'})`);
+      await failWithLog("同步失败", `服务器返回异常 (${xhr.status || '连接中断'})`);
     }
   };
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -26,6 +27,7 @@ MAX_EDIT_SIZE = 2 * 1024 * 1024
 MAX_UPLOAD_SIZE = 200 * 1024 * 1024
 # 项目包同步：暂存仓根目录（提交推送源），真仓取 ROOT/<项目名>（只做 ff-only 拉取）
 STAGE_BASE = Path(os.environ.get("ONE_SYNC_BASE", "~/onespace/hsgithub")).expanduser()
+DEPLOY_LOG = Path(os.environ.get("ONE_FILES_DEPLOY_LOG", "~/.logs/fileweb-deploy.log")).expanduser()
 TOKEN = hashlib.sha256(PASSWORD.encode()).hexdigest()
 COOKIE = "of_session"
 HERE = Path(__file__).resolve().parent
@@ -127,6 +129,18 @@ def sync_repo(root, emit=None):
     return True, "", log
 
 
+def dlog(msg):
+    """部署过程落文件日志：手机断线/超时后仍能查服务器做到哪一步"""
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    try:
+        DEPLOY_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(DEPLOY_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    print(line, flush=True)
+
+
 def deploy_zip(name, data, emit=None):
     """把 <name>.zip 覆盖式解压进暂存仓 STAGE_BASE/<name> → 提交推送 →
     真仓 ROOT/<name> ff-only 拉取；返回 (ok, 错误信息, log)。
@@ -135,22 +149,31 @@ def deploy_zip(name, data, emit=None):
     log = []
     step = emit or (lambda _msg: None)
     stage, real = STAGE_BASE / name, ROOT / name
+
+    def mark(msg):
+        dlog(f"{name}: {msg}")
+        step(msg)
+
     try:
+        mark(f"▶ 开始部署，收到 zip {human(len(data))}")
+        t = time.time()
         if not (stage / ".git").is_dir():        # 首次：拷真仓的 .git（不拷 1.3G 工作区）
             if not (real / ".git").is_dir():
                 return False, f"真仓 {real} 不存在或不是 Git 仓库", log
-            step("初始化暂存仓…")
+            mark("初始化暂存仓…")
             shutil.copytree(real / ".git", stage / ".git")
             code, out = git(stage, "reset", "--hard")   # 拷来的仓工作区是空的，按 HEAD 铺出来
             log.append(f"git reset --hard → {out.splitlines()[0] if out else 'ok'}")
             if code:
                 return False, out or "git reset 失败", log
-        step("拉取远端最新代码…")
+            mark(f"✓ 暂存仓就绪（{time.time() - t:.1f}s）")
+        mark("拉取远端最新代码…")
+        t = time.time()
         code, out = git(stage, "pull")
         log.append(f"git pull → {out.splitlines()[0] if out else 'ok'}")
         if code:
             return False, out or "git pull 失败", log
-        step("解压中…")
+        mark(f"✓ git pull 完成（{time.time() - t:.1f}s）")
         # 先整体校验再动工作区：坏包不能把暂存仓清空
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             keep = []
@@ -163,6 +186,8 @@ def deploy_zip(name, data, emit=None):
                 keep.append(zi)
             if not keep:
                 return False, "压缩包里没有可部署的文件", log
+            mark(f"解压中（{len(keep)} 个条目）…")
+            t = time.time()
             tmp = Path(tempfile.mkdtemp(prefix=f".{name}.deploy-", dir=STAGE_BASE))
             try:
                 z.extractall(tmp, members=keep)  # 解压进临时目录，全程不动仓
@@ -196,7 +221,7 @@ def deploy_zip(name, data, emit=None):
                 os.rename(src, stage)       # 整目录换根，无逐条搬动
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-        step("解压完成，正在 Git 提交…")
+        mark(f"✓ 解压完成，已铺进暂存仓 {stage}（{len(keep)} 个条目，{time.time() - t:.1f}s）")
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
         # RuntimeError：加密包；NotImplementedError：未知压缩法
         return False, f"不是有效的 zip: {e}", log
@@ -204,6 +229,8 @@ def deploy_zip(name, data, emit=None):
         return False, f"同步超时（{' '.join(e.cmd)}）", log
 
     try:
+        mark("git add -A 中…")
+        t = time.time()
         code, out = git(stage, "add", "-A")
         log.append(f"git add -A → {out.splitlines()[0] if out else 'ok'}")
         if code:
@@ -214,18 +241,24 @@ def deploy_zip(name, data, emit=None):
             log.append(f"git commit --no-verify → {out.splitlines()[0] if out else 'ok'}")
             if code:
                 return False, out or "git commit 失败", log
+            mark(f"✓ 已提交（{time.time() - t:.1f}s）")
         else:
             log.append("无改动，跳过")
-        step("Git push 中…")
+            mark("✓ 无改动，跳过提交")
+        mark("Git push 中…")
+        t = time.time()
         code, out = git(stage, "push")
         log.append(f"git push → {out or 'ok'}")
         if code:
-            return False, out or "git push 失败", log
-        step("推送完成，同步本地目录中…")
+            return False, (f"解压和提交已完成，但 push 失败，可手动进 {stage} 执行 git push：{out}"
+                           if out else f"解压和提交已完成，但 push 失败，可手动进 {stage} 执行 git push"), log
+        mark(f"✓ push 完成（{time.time() - t:.1f}s）")
+        mark("同步本地真仓中…")
         code, out = git(real, "pull", "--ff-only")
         log.append(f"git pull --ff-only → {out or 'ok'}")
         if code:                                 # push 已成功，真仓拉取失败不回滚
             return False, f"已推送，但 {name} 拉取失败：{out}" if out else f"已推送，但 {name} 拉取失败", log
+        mark("✅ 全部完成")
     except subprocess.TimeoutExpired as e:
         return False, f"同步超时（{' '.join(e.cmd)}）", log
     return True, "", log
@@ -740,6 +773,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_list(q.get("path", [""])[0])
         if u.path == "/api/file":
             return self.api_read(q.get("path", [""])[0])
+        if u.path == "/api/deploy/log":
+            return self.api_deploy_log()
         if u.path.startswith("/raw/"):
             return self.api_raw(unquote(u.path[5:]))
         self._send(404, "not found", "text/plain")
@@ -1025,7 +1060,9 @@ class Handler(BaseHTTPRequestHandler):
         """上传 <项目名>.zip → 覆盖式解压进暂存仓 → 提交推送 → 真仓 ff-only 拉取（支持 ?stream=1 分阶段实时回报）"""
         stream = parse_qs(urlparse(self.path).query).get("stream") == ["1"]
         emit = None
+        t0 = time.time()
         try:
+            dlog(f"▶ 开始接收上传 body（Content-Length: {self.headers.get('Content-Length') or '未知'}）")
             _, fp = self._multipart()      # 表单只需要文件 part，普通字段用不上
             if fp is None or not fp.get_filename():
                 return self._json({"error": "没有文件"}, 400)
@@ -1035,28 +1072,41 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 return self._json({"error": err}, 400)
             data = fp.get_payload(decode=True)
+            dlog(f"{name}: ✓ 上传接收完毕 {human(len(data))}（{time.time() - t0:.1f}s），之后不再依赖网络")
             if len(data) > MAX_UPLOAD_SIZE:
                 return self._json({"error": f"超过 {human(MAX_UPLOAD_SIZE)} 上限"}, 400)
             if not stream:
                 with _LOCK:
                     ok, err, log = deploy_zip(name, data)
+                dlog(f"{name}: {'✅ 部署成功' if ok else '✗ 部署失败：' + err}")
                 if not ok:
                     return self._json({"error": err, "log": log}, 400)
                 return self._json({"ok": True, "log": log})
 
             emit = self._start_stream()
             emit({"stage": "等待锁释放…"})
+            dlog(f"{name}: 等待全局锁…")
             with _LOCK:
                 ok, err, log = deploy_zip(name, data, emit=lambda st: emit({"stage": st}))
+            dlog(f"{name}: {'✅ 部署成功' if ok else '✗ 部署失败：' + err}")
             if not ok:
                 emit({"done": True, "ok": False, "error": err, "log": log})
             else:
                 emit({"done": True, "ok": True, "log": log})
         except Exception as e:
+            dlog(f"✗ 部署异常：{e}")
             if emit is not None:
                 emit({"done": True, "ok": False, "error": f"上传失败: {e}"})
             else:
                 return self._json({"error": f"上传失败: {e}"}, 400)
+
+    def api_deploy_log(self):
+        """最近 60 行部署日志：手机断线/超时后用它查服务器到底做到哪一步"""
+        try:
+            lines = DEPLOY_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+        except OSError:
+            lines = []
+        return self._json({"ok": True, "log": lines})
 
 
 def main():
